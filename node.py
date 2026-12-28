@@ -1,4 +1,4 @@
-"""One node of the cluster: causal chat and a replicated key-value store, ordered by logical clocks.
+"""One node of the cluster: causal chat, a replicated key-value store and a bank with snapshots.
 
 All state is in memory and guarded by one lock. Nodes talk over HTTP: every peer has its own outgoing queue
 and sender thread, so a link is reliable, in order (FIFO) and delivers each message exactly once.
@@ -7,6 +7,7 @@ import json
 import os
 import threading
 import urllib.request
+import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
@@ -156,7 +157,53 @@ def on_kv(sender, message):
     keep(message["key"], message["version"])
 
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+# ---------- Part 6: bank account and Chandy-Lamport snapshot ----------
+# Money and markers use the same FIFO links, so a marker separates the money sent before it from the money after it.
+
+balance = 1000
+snapshots = {}          # id -> {"balance", "in_flight": {peer: [amounts]}, "open": peers whose marker is missing}
+
+
+def transfer(to, amount):
+    global balance
+    if to not in links or type(amount) is not int or amount <= 0:
+        raise ValueError("need another node and a positive whole amount")
+    with lock:
+        if amount > balance:
+            return 409, {"error": "not enough money"}
+        balance -= amount
+        links[to].send({"type": "money", "amount": amount})
+        return 200, {"balance": balance}
+
+
+def on_money(sender, message):
+    global balance
+    balance += message["amount"]
+    for snapshot in snapshots.values():
+        if sender in snapshot["open"]:          # sent before the sender's marker: it was in flight
+            snapshot["in_flight"][sender].append(message["amount"])
+
+
+def record(snapshot_id):
+    """Record our own state, then send markers before anything else can be sent."""
+    snapshots[snapshot_id] = {"balance": balance, "in_flight": {n: [] for n in links}, "open": set(links)}
+    broadcast({"type": "marker", "id": snapshot_id})
+
+
+def start_snapshot():
+    snapshot_id = uuid.uuid4().hex
+    with lock:
+        record(snapshot_id)
+    return snapshot_id
+
+
+def on_marker(sender, message):
+    if message["id"] not in snapshots:
+        record(message["id"])
+    snapshots[message["id"]]["open"].discard(sender)
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 
 # ---------- HTTP ----------
@@ -215,6 +262,25 @@ class Handler(BaseHTTPRequestHandler):
         if not all(type(count) is int and count >= 0 for count in context.values()):
             raise ValueError("context must be a vector clock")
         return 200, put(key, body["value"], context)
+
+    def GET_balance(self, _):
+        with lock:
+            return 200, {"balance": balance}
+
+    def POST_transfer(self, _):
+        body = self.body()
+        return transfer(body["to"], body["amount"])
+
+    def POST_snapshot(self, _):
+        return 200, {"id": start_snapshot()}
+
+    def GET_snapshot(self, snapshot_id):
+        with lock:
+            s = snapshots.get(snapshot_id)
+            if s is None:
+                return 404, {"error": "unknown snapshot"}
+            return 200, {"done": not s["open"], "balance": s["balance"],
+                         "in_flight": {n: list(amounts) for n, amounts in s["in_flight"].items()}}
 
     def log_message(self, *args):
         pass

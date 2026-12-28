@@ -1,4 +1,4 @@
-"""One node of the cluster: causal chat with Lamport and vector clocks.
+"""One node of the cluster: causal chat and a replicated key-value store, ordered by logical clocks.
 
 All state is in memory and guarded by one lock. Nodes talk over HTTP: every peer has its own outgoing queue
 and sender thread, so a link is reliable, in order (FIFO) and delivers each message exactly once.
@@ -129,7 +129,34 @@ def on_chat(sender, message):
         show(entry)
 
 
-HANDLERS = {"chat": on_chat}
+# ---------- Parts 4-5: replicated store ----------
+
+store = {}              # key -> versions {"value", "vc"}; more than one version means a conflict
+used_counter = {}       # key -> the last counter this node gave to its own write
+
+
+def keep(key, new):
+    """Add a version unless we have it or a later one. Remove the versions that it replaces."""
+    versions = store.get(key, [])
+    if not any(vc_le(new["vc"], old["vc"]) for old in versions):
+        store[key] = [old for old in versions if not vc_le(old["vc"], new["vc"])] + [new]
+
+
+def put(key, value, context):
+    with lock:
+        counter = max(context.get(NODE_ID, 0), used_counter.get(key, 0)) + 1
+        used_counter[key] = counter
+        version = {"value": value, "vc": {**context, NODE_ID: counter}}
+        keep(key, version)
+        broadcast({"type": "kv", "key": key, "version": version})
+        return version
+
+
+def on_kv(sender, message):
+    keep(message["key"], message["version"])
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv}
 
 
 # ---------- HTTP ----------
@@ -157,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "not found"})
         try:
             status, answer = route(unquote(arg))
-        except (KeyError, TypeError, ValueError) as e:
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
             status, answer = 400, {"error": f"bad request: {e!r}"}
         self.reply(status, answer)
 
@@ -177,6 +204,17 @@ class Handler(BaseHTTPRequestHandler):
     def GET_log(self, _):
         with lock:
             return 200, {"messages": list(log)}
+
+    def GET_kv(self, key):
+        with lock:
+            return 200, {"versions": list(store.get(key, []))}
+
+    def PUT_kv(self, key):
+        body = self.body()
+        context = body.get("context") or {}
+        if not all(type(count) is int and count >= 0 for count in context.values()):
+            raise ValueError("context must be a vector clock")
+        return 200, put(key, body["value"], context)
 
     def log_message(self, *args):
         pass
